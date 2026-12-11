@@ -2,6 +2,15 @@
 # -*- coding: utf-8 -*-
 """Train the WRACE LIME head from the cached features (see extract_features.py).
 
+Model independent: the same script is used for Gemma, Qwen or any other causal LM.
+The hidden size and the number of cached layers are read from the feature cache, so the
+only thing that selects the model is --model_name (e.g. gemma3-1b, qwen25-05b, qwen3-06b):
+
+    cache dir  : <base_dir>/<model_name>/feature_cache
+    output dir : <base_dir>/<model_name>/lime_regressor_v2
+
+--cache_dir / --output_dir can still be given explicitly and override these defaults.
+
 Compared with the previous version this script
   * trains on cached features -> seconds per epoch instead of ~5.5 minutes,
   * uses a compact head (SimpleLimeHead) with optional features-only ablation,
@@ -11,7 +20,11 @@ Compared with the previous version this script
   * runs simple baselines (word identity, ridge on lexical / dynamic features),
   * has a --sanity_overfit mode, and a saner schedule / regularization.
 
-Gemma is not needed here; no generation and no LIME computation happen.
+The language model itself is not needed here; no generation and no LIME computation happen.
+
+Examples:
+    CUDA_VISIBLE_DEVICES=5 python train.py --model_name gemma3-1b
+    CUDA_VISIBLE_DEVICES=5 python train.py --model_name qwen3-06b
 """
 
 import argparse
@@ -32,6 +45,9 @@ from torch.utils.data import random_split
 from tqdm import tqdm
 
 from wrace import SimpleLimeHead
+
+
+DEFAULT_BASE_DIR = "/mnt/disk3/honarvar/WRACE"
 
 
 # -----------------------------------------------------------------------------
@@ -315,6 +331,8 @@ def train_epoch(model, optimizer, split, train_ids, extra_mean, extra_std, devic
 
 
 def build_model(args, train, device, dropout):
+    # Hidden size and number of cached layers come from the cache, not from the model name,
+    # so Gemma (1152), Qwen2.5-0.5B (896), Qwen3-0.6B (1024) etc. all work unchanged.
     hidden = train.word_states.shape[-1]
     return SimpleLimeHead(
         gemma_hidden_size=hidden,
@@ -348,8 +366,12 @@ def sanity_overfit(args, train, train_ids, extra_mean, extra_std, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cache_dir", default="/mnt/disk3/honarvar/WRACE/gemma3-1b/feature_cache")
-    parser.add_argument("--output_dir", default="/mnt/disk3/honarvar/WRACE/gemma3-1b/lime_regressor_v2")
+    parser.add_argument("--model_name", default=None,
+                        help="Folder name of the model under --base_dir (e.g. gemma3-1b, qwen25-05b, qwen3-06b). "
+                             "Selects <base_dir>/<model_name>/feature_cache and .../lime_regressor_v2.")
+    parser.add_argument("--base_dir", default=DEFAULT_BASE_DIR)
+    parser.add_argument("--cache_dir", default=None, help="Override the feature-cache directory.")
+    parser.add_argument("--output_dir", default=None, help="Override the output directory.")
     parser.add_argument("--tensorboard_dir", default=None)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch_size", type=int, default=128)
@@ -358,14 +380,14 @@ def main():
     parser.add_argument("--weight_decay", type=float, default=1e-2)
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--hidden_dim", type=int, default=128)
-    parser.add_argument("--patience", type=int, default=12, help="Early-stopping patience (epochs).")
+    parser.add_argument("--patience", type=int, default=20, help="Early-stopping patience (epochs).")
     parser.add_argument("--lr_patience", type=int, default=5)
     parser.add_argument("--min_lr", type=float, default=1e-5)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--loss", choices=["mse", "rank", "mse+rank"], default="mse+rank")
     parser.add_argument("--rank_weight", type=float, default=1.0)
     parser.add_argument("--select_metric", choices=["auto", "nmse", "spearman"], default="auto")
-    parser.add_argument("--no_states", action="store_true", help="Ablation: features only, ignore Gemma hidden states.")
+    parser.add_argument("--no_states", action="store_true", help="Ablation: features only, ignore LM hidden states.")
     parser.add_argument("--no_extras", action="store_true", help="Ablation: hidden states only.")
     parser.add_argument("--skip_baselines", action="store_true")
     parser.add_argument("--sanity_overfit", type=int, default=0, help="Overfit N training examples and exit.")
@@ -378,16 +400,35 @@ def main():
     if args.no_states and args.no_extras:
         parser.error("--no_states and --no_extras cannot be combined.")
 
+    if args.cache_dir is None or args.output_dir is None:
+        if not args.model_name:
+            parser.error("Give --model_name (e.g. gemma3-1b or qwen3-06b), or both --cache_dir and --output_dir.")
+        model_dir = os.path.join(args.base_dir, args.model_name)
+        if args.cache_dir is None:
+            args.cache_dir = os.path.join(model_dir, "feature_cache")
+        if args.output_dir is None:
+            args.output_dir = os.path.join(model_dir, "lime_regressor_v2")
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
+    print(f"Model: {args.model_name or '(custom paths)'}")
+    print(f"Cache : {args.cache_dir}")
+    print(f"Output: {args.output_dir}")
     print("Loading cache...")
     train = Split(args.cache_dir, "train")
     test = Split(args.cache_dir, "test")
     if train.extra_names != test.extra_names:
         raise RuntimeError("Train and test caches were built with different feature sets.")
+    if train.word_states.shape[1:] != test.word_states.shape[1:]:
+        raise RuntimeError(
+            f"Train/test hidden-state shapes differ: {tuple(train.word_states.shape[1:])} vs "
+            f"{tuple(test.word_states.shape[1:])}. Were they extracted with different models?"
+        )
+    print(f"Hidden states: {train.word_states.shape[1]} cached layers x {train.word_states.shape[2]} dims "
+          f"| selected layers {train.selected_layers}")
     if args.no_extras:
         train.extras = train.extras[:, :0]
         test.extras = test.extras[:, :0]
@@ -467,6 +508,8 @@ def main():
                 "hidden_dim": args.hidden_dim, "dropout": args.dropout,
                 "use_states": not args.no_states, "no_extras": args.no_extras,
                 "loss": args.loss, "target_normalization": "per_example_rms",
+                "model_name": args.model_name,
+                "lm_hidden_size": int(train.word_states.shape[-1]),
             }, best_path)
             print(f"   saved best ({select}) -> {best_path}")
         else:

@@ -7,6 +7,17 @@ Essential Evaluation Suite for WRACE, LIME, Prompt and Random
 ارزیابی checkpoint نهایی WRACE روی SQuAD Validation (به‌عنوان Test) و مقایسه با LIME،
 Prompt و Random. این اسکریپت هیچ مرحله آموزشی ندارد.
 
+مستقل از مدل: همین اسکریپت برای Gemma و Qwen (2.5 / 3) کار می‌کند. معمولاً فقط یک آرگومان لازم است:
+    --model_name  نام پوشه‌ی مدل زیر --base_dir (مثلاً gemma3-1b ، qwen25-05b ، qwen3-06b)
+از روی آن مسیرها و فرمت پیام ساخته می‌شود:
+    test jsonl  : <base_dir>/<model_name>/lime_scores/validation.jsonl
+    cache dir   : <base_dir>/<model_name>/feature_cache
+    checkpoint  : <base_dir>/<model_name>/lime_regressor_v2/best_model.pt
+    output dir  : <base_dir>/<model_name>/essential_evaluation
+    model path  : <models_dir>/<model_name>
+    chat format : از روی نام مدل (gemma | qwen)؛ با --model_type قابل تغییر
+هر کدام را می‌توان صریحاً override کرد (مثلاً برای دیتاست دیگر).
+
 آزمایش‌ها:
 1. Regression fidelity: MSE، RMSE، MAE، Pearson، Spearman، Kendall و R².
 2. Ranking fidelity: Precision@K، Recall@K، F1@K و NDCG@K با LIME به‌عنوان مرجع.
@@ -18,7 +29,7 @@ Prompt و Random. این اسکریپت هیچ مرحله آموزشی ندار�
    BLEURT، throughput و GPU memory.
 
 تعریف امتیاز:
-BLEURT(original_gemma_answer, perturbed_gemma_answer)
+BLEURT(original_model_answer, perturbed_model_answer)
 
 Keep Top-K:
 فقط K کلمه برتر در context باقی می‌مانند.
@@ -30,7 +41,7 @@ Sufficiency(K) = BLEURT(full, full) - BLEURT(full, keep_top_k)
 Comprehensiveness(K) = BLEURT(full, full) - BLEURT(full, remove_top_k)
 
 نکته:
-WRACE فقط روی featureهای Gemma از قبل استخراج‌شده اجرا می‌شود؛ زمان استخراج feature در
+WRACE فقط روی featureهای مدل از قبل استخراج‌شده اجرا می‌شود؛ زمان استخراج feature در
 زمان WRACE لحاظ نشده است. LIME از lime_time_sec در JSONL خوانده می‌شود. این نسبت، speedup
 end-to-end نیست.
 
@@ -38,9 +49,18 @@ Ranking:
 در این نسخه ranking بر اساس وزن علامت‌دار و نزولی است؛ یعنی وزن مثبت بزرگ‌تر اولویت دارد.
 این تعریف با مقایسه مستقیم ضرایب LIME سازگار است و عمداً از قدرمطلق استفاده نمی‌کند.
 
+پرومپت candidate:
+--candidate_prompt lime  (پیش‌فرض) عیناً همان create_prompt اجرای LIME است، پس پاسخ مرجع و
+                          پاسخ‌های perturbed با یک قالب ساخته می‌شوند.
+--candidate_prompt legacy پرومپت یک‌خطی نسخه‌های قدیمی (فقط برای بازتولید نتایج قبلی).
+
+enable_thinking:
+باید با اجرای LIME یکی باشد. پیش‌فرض auto: برای مدل‌های qwen3 مقدار False و برای بقیه هیچ چیز پاس
+داده نمی‌شود.
+
 نمونه اجرا:
-CUDA_VISIBLE_DEVICES=5 python evaluate_wrace_essential.py --device cuda:0
-CUDA_VISIBLE_DEVICES=5 python evaluate_wrace_essential.py --device cuda:0 --max_examples 20
+CUDA_VISIBLE_DEVICES=5 python evaluate_wrace_essential.py --model_name gemma3-1b
+CUDA_VISIBLE_DEVICES=5 python evaluate_wrace_essential.py --model_name qwen3-06b --max_examples 20
 """
 
 import argparse
@@ -62,6 +82,10 @@ from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from wrace import SimpleLimeHead
+
+
+DEFAULT_BASE_DIR = "/mnt/disk3/honarvar/WRACE"
+DEFAULT_MODELS_DIR = "/mnt/disk3/honarvar/models"
 
 
 # -----------------------------------------------------------------------------
@@ -128,6 +152,59 @@ def gpu_memory_gb(device):
 def print_stage(message):
     """چاپ عنوان مرحله با قالب یکسان."""
     print(f"\n{'=' * 100}\n{message}\n{'=' * 100}", flush=True)
+
+
+# -----------------------------------------------------------------------------
+# Prompt / message construction
+# -----------------------------------------------------------------------------
+
+def user_message(text, prompt_format="gemma"):
+    """ساخت پیام user مطابق فرمت chat template مدل.
+
+    gemma: content به‌صورت لیست بخش‌های متنی
+    qwen : content به‌صورت رشته ساده
+    """
+    if prompt_format == "gemma":
+        return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+    if prompt_format == "qwen":
+        return [{"role": "user", "content": text}]
+    raise ValueError(f"Unknown prompt_format: {prompt_format}")
+
+
+def lime_prompt_text(context, question):
+    """متن پرومپت دقیقاً مطابق create_prompt در اجرای LIME (شامل newlineهای ابتدا و انتها)."""
+    return f"""
+Read the context carefully.
+
+Answer the question in one short sentence.
+Use only information from the context.
+
+Context:
+{context}
+
+Question:
+{question}
+
+Answer:
+"""
+
+
+def legacy_prompt_text(context, question):
+    """پرومپت یک‌خطی نسخه‌های قدیمی این اسکریپت (فقط برای بازتولید نتایج قبلی)."""
+    return (
+        "Read the context carefully. Answer the question in one short sentence. "
+        "Use only information from the context.\n\n"
+        f"Context:\n{context}\n\nQuestion:\n{question}\n\nAnswer:"
+    )
+
+
+def candidate_message(context, question, prompt_format, candidate_prompt):
+    """ساخت پیام candidate برای یک context دست‌کاری‌شده."""
+    if candidate_prompt == "lime":
+        text = lime_prompt_text(context, question)
+    else:
+        text = legacy_prompt_text(context, question)
+    return user_message(text, prompt_format)
 
 
 # -----------------------------------------------------------------------------
@@ -314,29 +391,39 @@ def iter_batches(dataset, start, max_examples, batch_size):
 
 
 # -----------------------------------------------------------------------------
-# Gemma generation
+# Language-model generation (Gemma / Qwen / any chat causal LM)
 # -----------------------------------------------------------------------------
 
-class GemmaGenerator:
-    """بارگذاری Gemma و اجرای greedy generation با batch و مرتب‌سازی طول ورودی."""
+class LMGenerator:
+    """بارگذاری مدل زبانی و اجرای greedy generation با batch و مرتب‌سازی طول ورودی.
 
-    def __init__(self, model_name, device):
+    enable_thinking=None یعنی هیچ آرگومانی به chat template داده نمی‌شود.
+    """
+
+    def __init__(self, model_name, device, enable_thinking=None):
         self.device = device
-        print_stage("Loading Gemma tokenizer and model")
+        self.enable_thinking = enable_thinking
+        print_stage("Loading language model tokenizer and model")
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.tokenizer.padding_side = "left"
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
         self.model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=self.dtype).to(device).eval()
-        print(f"[Gemma] model={model_name} | dtype={self.dtype} | device={device}", flush=True)
+        print(f"[LM] model={model_name} | dtype={self.dtype} | device={device} | "
+              f"enable_thinking={enable_thinking}", flush=True)
 
     def render(self, messages):
-        """رندر پیام با chat template مدل Gemma."""
-        return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        """رندر پیام با chat template مدل."""
+        kwargs = {}
+        if self.enable_thinking is not None:
+            kwargs["enable_thinking"] = self.enable_thinking
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **kwargs
+        )
 
     @torch.inference_mode()
-    def generate(self, messages_list, max_new_tokens, batch_size, desc="Gemma generation"):
+    def generate(self, messages_list, max_new_tokens, batch_size, desc="LM generation"):
         """تولید پاسخ batch‌شده و بازگرداندن خروجی‌ها در ترتیب اولیه."""
         if not messages_list:
             return []
@@ -352,8 +439,10 @@ class GemmaGenerator:
                 [texts[index] for index in indices], return_tensors="pt", padding=True,
                 pad_to_multiple_of=8, add_special_tokens=False
             ).to(self.device)
+            # temperature/top_p/top_k=None مطابق اجرای LIME؛ در greedy تأثیری روی خروجی ندارد.
             generated = self.model.generate(
-                **enc, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True
+                **enc, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True,
+                temperature=None, top_p=None, top_k=None,
             )
             new_tokens = generated[:, enc["input_ids"].shape[1]:]
             decoded = self.tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
@@ -363,6 +452,9 @@ class GemmaGenerator:
             progress.set_postfix({"done": f"{min(start + len(indices), len(order))}/{len(order)}",
                                   "GPU_alloc_GB": format_number(allocated, 1) if allocated is not None else "CPU"})
         return answers
+
+
+GemmaGenerator = LMGenerator  # backward-compatible name
 
 
 # -----------------------------------------------------------------------------
@@ -635,7 +727,7 @@ def evaluate_batch(samples, wrace_model, gemma, bleurt, args, per_example_file, 
             'Rank them from most important to least important. Return ONLY this JSON format: '
             '{"indices": [index_1, index_2, ...]}. Do not include explanations.'
         )
-        prompt_messages.append([{"role": "user", "content": [{"type": "text", "text": prompt}]}])
+        prompt_messages.append(user_message(prompt, args.prompt_format))
 
         random_start = time.perf_counter()
         random_rankings = []
@@ -702,9 +794,7 @@ def evaluate_batch(samples, wrace_model, gemma, bleurt, args, per_example_file, 
     unique_keys = list(unique_contexts.keys())
     pending_keys = [key for key in unique_keys if unique_contexts[key] != records[key[0]]["context"]]
     candidate_messages = [
-        [{"role": "user", "content": [{"type": "text", "text":
-            f"Read the context carefully. Answer the question in one short sentence. Use only information from the context.\n\n"
-            f"Context:\n{unique_contexts[key]}\n\nQuestion:\n{questions[key[0]]}\n\nAnswer:"}]}]
+        candidate_message(unique_contexts[key], questions[key[0]], args.prompt_format, args.candidate_prompt)
         for key in pending_keys
     ]
 
@@ -796,6 +886,8 @@ def evaluate_batch(samples, wrace_model, gemma, bleurt, args, per_example_file, 
                 for method in methods
             },
         }
+        if "distractor" in records[i]:
+            sample_result["distractor"] = records[i]["distractor"]
         if args.save_candidate_answers:
             sample_result["candidate_answers"] = {
                 method: {mode: {k: metrics["answers"] for k, metrics in finalized[method][mode].items()}
@@ -884,7 +976,6 @@ def summarize_ranking(all_samples, args):
     """محاسبه میانگین و cluster-bootstrap CI برای ranking هر روش."""
     methods, metrics = ("lime", "prompt", "random", "wrace"), ("precision", "recall", "f1", "ndcg", "overlap")
     result = {}
-    jobs = [(method, k, metric) for method in methods for k in args.k_values for metric in metrics]
     for method_index, method in enumerate(methods):
         result[method] = {}
         for k in args.k_values:
@@ -999,7 +1090,7 @@ def summarize_efficiency(all_samples, efficiency, total_elapsed, peak_allocated_
         "prompt_valid_index_rate": efficiency["prompt_valid_indices"] / efficiency["prompt_requested_indices"]
         if efficiency["prompt_requested_indices"] else None,
         "timing_note": (
-            "WRACE time measures only SimpleLimeHead inference on precomputed Gemma features and excludes "
+            "WRACE time measures only SimpleLimeHead inference on precomputed model features and excludes "
             "feature extraction. LIME time is lime_time_sec from JSONL. Their ratio is descriptive, not "
             "end-to-end speedup. Candidate generation and BLEURT are shared evaluation costs."
         ),
@@ -1066,23 +1157,92 @@ def print_efficiency(efficiency):
 
 
 # -----------------------------------------------------------------------------
+# Argument resolution
+# -----------------------------------------------------------------------------
+
+def resolve_arguments(parser, args):
+    """Fill every derived path / format from --model_name unless given explicitly."""
+    if args.model_name is None and args.gemma_model:
+        args.model_name = os.path.basename(os.path.normpath(args.gemma_model))
+
+    needs_name = any(
+        getattr(args, key) is None
+        for key in ("test_jsonl", "cache_dir", "wrace_checkpoint", "output_dir", "gemma_model")
+    )
+    if needs_name and not args.model_name:
+        parser.error(
+            "Give --model_name (e.g. gemma3-1b, qwen25-05b, qwen3-06b), or pass --test_jsonl, "
+            "--cache_dir, --wrace_checkpoint, --output_dir and --gemma_model explicitly."
+        )
+
+    model_dir = os.path.join(args.base_dir, args.model_name or "")
+    if args.test_jsonl is None:
+        args.test_jsonl = os.path.join(model_dir, "lime_scores", "validation.jsonl")
+    if args.cache_dir is None:
+        args.cache_dir = os.path.join(model_dir, "feature_cache")
+    if args.wrace_checkpoint is None:
+        args.wrace_checkpoint = os.path.join(model_dir, "lime_regressor_v2", "best_model.pt")
+    if args.output_dir is None:
+        args.output_dir = os.path.join(model_dir, "essential_evaluation")
+    if args.gemma_model is None:
+        candidate = os.path.join(args.models_dir, args.model_name)
+        # --models_dir may already point at the model folder itself
+        if not os.path.isdir(candidate) and os.path.isfile(os.path.join(args.models_dir, "config.json")):
+            candidate = args.models_dir
+        args.gemma_model = candidate
+
+    label = f"{args.model_name or ''} {args.gemma_model}".lower()
+
+    # Chat-message format.
+    if args.model_type == "auto":
+        if "gemma" in label:
+            args.prompt_format = "gemma"
+        elif "qwen" in label:
+            args.prompt_format = "qwen"
+        else:
+            parser.error("Could not infer the model type; pass --model_type gemma or qwen.")
+    else:
+        args.prompt_format = args.model_type
+
+    # enable_thinking: must be identical to the value used in the LIME run.
+    if args.enable_thinking == "auto":
+        args.enable_thinking_value = False if "qwen3" in label else None
+    else:
+        args.enable_thinking_value = {"default": None, "true": True, "false": False}[args.enable_thinking]
+
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description="Essential evaluation of WRACE against LIME, Prompt and Random")
-    parser.add_argument("--test_jsonl", type=str, default="/mnt/disk3/honarvar/WRACE/gemma3-1b/lime_scores/validation.jsonl")
-    parser.add_argument("--cache_dir", type=str, default="/mnt/disk3/honarvar/WRACE/gemma3-1b/feature_cache")
+    parser.add_argument("--model_name", type=str, default=None,
+                        help="Model folder name under --base_dir (gemma3-1b, qwen25-05b, qwen3-06b). "
+                             "Derives all paths and the chat format.")
+    parser.add_argument("--model_type", type=str, default="auto", choices=["auto", "gemma", "qwen"],
+                        help="Chat-message format; auto infers it from the model name.")
+    parser.add_argument("--enable_thinking", type=str, default="auto",
+                        choices=["auto", "default", "true", "false"],
+                        help="Forwarded to apply_chat_template. auto = False for Qwen3 only, nothing otherwise. "
+                             "Must match the LIME run.")
+    parser.add_argument("--candidate_prompt", type=str, default="lime", choices=["lime", "legacy"],
+                        help="lime = exact create_prompt of the LIME run; legacy = old one-line prompt.")
+    parser.add_argument("--base_dir", type=str, default=DEFAULT_BASE_DIR)
+    parser.add_argument("--models_dir", type=str, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--test_jsonl", type=str, default=None)
+    parser.add_argument("--cache_dir", type=str, default=None)
     parser.add_argument("--cache_split", type=str, default="test", choices=["test", "validation"])
-    parser.add_argument("--wrace_checkpoint", type=str, default="/mnt/disk3/honarvar/WRACE/gemma3-1b/lime_regressor_v2/best_model.pt")
-    parser.add_argument("--gemma_model", type=str, default="/mnt/disk3/honarvar/models/gemma3-1b/")
+    parser.add_argument("--wrace_checkpoint", type=str, default=None)
+    parser.add_argument("--gemma_model", "--model", dest="gemma_model", type=str, default=None,
+                        help="Explicit model path (default: <models_dir>/<model_name>).")
     parser.add_argument("--bleurt_model", type=str, default="lucadiliello/BLEURT-20-D12")
-    parser.add_argument("--output_dir", type=str, default="/mnt/disk3/honarvar/WRACE/gemma3-1b/essential_evaluation")
+    parser.add_argument("--output_dir", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--max_new_tokens", type=int, default=128)
     parser.add_argument("--prompt_max_new_tokens", type=int, default=128)
     parser.add_argument("--k_values", type=str, default="1,2,4,8,16,32")
-    parser.add_argument("--eval_batch_size", type=int, default=64)
+    parser.add_argument("--eval_batch_size", type=int, default=4)
     parser.add_argument("--gen_batch", type=int, default=512)
     parser.add_argument("--bleurt_batch_size", type=int, default=512)
     parser.add_argument("--random_repeats", type=int, default=5)
@@ -1111,6 +1271,8 @@ def main():
     if args.start < 0 or (args.max_examples is not None and args.max_examples < 1):
         parser.error("--start must be non-negative and --max_examples must be positive.")
 
+    resolve_arguments(parser, args)
+
     if args.device == "cuda":
         args.device = "cuda:0"
     if args.device.startswith("cuda") and not torch.cuda.is_available():
@@ -1136,6 +1298,9 @@ def main():
     run_start_time = time.perf_counter()
     print_stage("WRACE FINAL EVALUATION CONFIGURATION")
     print(f"Device: {args.device}")
+    print(f"Model name: {args.model_name} | path: {args.gemma_model}")
+    print(f"Chat format: {args.prompt_format} | enable_thinking: {args.enable_thinking_value} "
+          f"(must match the LIME run) | candidate prompt: {args.candidate_prompt}")
     print(f"JSONL: {args.test_jsonl}")
     print(f"Feature cache: {args.cache_dir}/{args.cache_split}")
     print(f"Checkpoint: {args.wrace_checkpoint}")
@@ -1160,6 +1325,18 @@ def main():
     checkpoint = torch.load(args.wrace_checkpoint, map_location="cpu", weights_only=True)
     args.checkpoint = checkpoint
     first_sample = dataset[args.start]
+
+    checkpoint_model = checkpoint.get("model_name")
+    if checkpoint_model and args.model_name and checkpoint_model != args.model_name:
+        print(f"[warning] checkpoint was trained for model '{checkpoint_model}' but evaluating '{args.model_name}'.",
+              flush=True)
+    checkpoint_hidden = checkpoint.get("lm_hidden_size")
+    if checkpoint_hidden and int(checkpoint_hidden) != int(first_sample["word_states"].shape[-1]):
+        raise RuntimeError(
+            f"Checkpoint hidden size {checkpoint_hidden} != cached feature size "
+            f"{int(first_sample['word_states'].shape[-1])}: checkpoint and feature cache come from different models."
+        )
+
     wrace_model = SimpleLimeHead(
         gemma_hidden_size=int(first_sample["word_states"].shape[-1]),
         num_layers=int(first_sample["word_states"].shape[1]),
@@ -1185,7 +1362,7 @@ def main():
           f"best_monitor={checkpoint.get('best_monitor')} | select_metric={checkpoint.get('select_metric')}", flush=True)
 
     # Load generation and scoring models
-    gemma = GemmaGenerator(args.gemma_model, args.device_obj)
+    gemma = LMGenerator(args.gemma_model, args.device_obj, enable_thinking=args.enable_thinking_value)
     bleurt = BleurtScorer(args.bleurt_model, args.device_obj, args.bleurt_batch_size)
     model_load_allocated_gb, model_load_reserved_gb = gpu_memory_gb(args.device_obj)
     if args.device_obj.type == "cuda":
@@ -1195,6 +1372,8 @@ def main():
     config = vars(args).copy()
     config.pop("device_obj", None)
     config.pop("checkpoint", None)
+    config["enable_thinking_resolved"] = args.enable_thinking_value
+    config.pop("enable_thinking_value", None)
     config["k_values"] = args.k_values
     config["wrace_checkpoint_epoch"] = checkpoint.get("epoch")
     config["wrace_best_monitor"] = checkpoint.get("best_monitor")
@@ -1249,7 +1428,10 @@ def main():
     )
 
     summary = {
-        "evaluation_protocol": "SQuAD validation used only as final test",
+        "evaluation_protocol": "Validation split used only as final test",
+        "model_name": args.model_name, "prompt_format": args.prompt_format,
+        "candidate_prompt": args.candidate_prompt,
+        "enable_thinking": args.enable_thinking_value,
         "methods": ["lime", "prompt", "random", "wrace"],
         "k_values": args.k_values, "random_repeats": args.random_repeats,
         "confidence_level": args.confidence_level, "bootstrap_samples": args.bootstrap_samples,
@@ -1278,6 +1460,12 @@ def main():
     print_stage("RANKING FIDELITY: METHODS vs LIME")
     print(json.dumps(json_safe(ranking), ensure_ascii=False, indent=2))
     print_efficiency(efficiency_report)
+
+    valid_rate = efficiency_report.get("prompt_valid_index_rate")
+    if valid_rate is not None and valid_rate < 0.5:
+        print(f"\n[warning] prompt_valid_index_rate={valid_rate:.3f} is low: the Prompt baseline mostly "
+              "fell back to the default word order. For Qwen3 check --enable_thinking false and "
+              "--prompt_max_new_tokens.", flush=True)
 
     total_wall_time = time.perf_counter() - run_start_time
     print_stage("EVALUATION COMPLETED")

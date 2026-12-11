@@ -1,25 +1,41 @@
 """
-SQuAD + Gemma-3-1B + LIME(BLEURT) - Single GPU
+SQuAD-style QA + (Gemma | Qwen) + LIME(BLEURT) - Single GPU
 
 The LIME methodology is kept unchanged:
     - Same per-example random seed: seed + dataset index.
     - Same word-removal perturbation algorithm.
-    - Same prompts and Gemma generation settings.
+    - Same prompts and generation settings.
     - Same BLEURT reference/candidate pairs.
     - Same cosine distance, kernel, and Weighted Ridge regression.
 
+What is selectable at run time:
+    --model_type {gemma,qwen}   chat-message format used for the prompt
+                                gemma: content = [{"type": "text", "text": ...}]
+                                qwen : content = "plain string"
+    --model PATH                local path (or HF id) of the language model
+    --dataset_path PATH         optional dataset saved with save_to_disk()
+                                (e.g. produced by prepare_datasets.py); default is rajpurkar/squad
+    --enable_thinking {default,true,false}
+                                forwarded to apply_chat_template (Qwen3 only);
+                                'default' passes nothing (same as the earlier runs)
+
 Execution and resume behavior:
     - Runs in one process on one selected GPU; no Accelerate/distributed barriers.
-    - The existing merged <out_dir>/train.jsonl is read to skip completed examples.
-    - New Train records are appended directly to that same train.jsonl file.
-    - Validation resumes from <out_dir>/validation.jsonl, or starts from the beginning
-      if that file does not exist.
-    - Original LIME perturbation, generation, BLEURT, and regression logic is unchanged.
+    - The existing <out_dir>/<split>.jsonl is read to skip completed examples.
+    - New records are appended directly to that same file.
 
-Run on physical GPU 5:
-    CUDA_VISIBLE_DEVICES=5 python lime_inference.py --split both --data_percent 10
+Examples (physical GPU 5 is visible to PyTorch as cuda:0):
+    CUDA_VISIBLE_DEVICES=5 python lime_inference.py --model_type gemma \
+        --model /mnt/disk3/honarvar/models/gemma3-1b \
+        --out_dir /mnt/disk3/honarvar/WRACE/gemma3-1b/lime_scores --split both --data_percent 10
 
-With CUDA_VISIBLE_DEVICES=5, the selected physical GPU is visible to PyTorch as cuda:0.
+    CUDA_VISIBLE_DEVICES=5 python lime_inference.py --model_type qwen \
+        --model /mnt/disk3/honarvar/models/qwen3-06b \
+        --out_dir /mnt/disk3/honarvar/WRACE/qwen3-06b/lime_scores --split both --data_percent 10
+
+Sharing one dataset between two GPUs (run each line on its own GPU, then concatenate the files):
+    CUDA_VISIBLE_DEVICES=2 python lime_inference.py ... --out_dir OUT/part0 --start 0   --end 500
+    CUDA_VISIBLE_DEVICES=3 python lime_inference.py ... --out_dir OUT/part1 --start 500
 """
 
 import argparse
@@ -44,9 +60,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 # Configuration
 # ============================================================================
 
-DEFAULT_MODEL = "/mnt/disk3/honarvar/models/qwen25-05b/"
 DEFAULT_BLEURT = "lucadiliello/BLEURT-20-D12"
-DEFAULT_OUT_DIR = "/mnt/disk3/honarvar/WRACE/qwen25-05b/lime_scores"
 
 DEFAULT_NUM_SAMPLES = 1000
 DEFAULT_MAX_NEW_TOKENS = 128
@@ -60,35 +74,19 @@ DEFAULT_KERNEL_WIDTH = 25
 # Prompt
 # ============================================================================
 
-#gemma3 format :
-# def create_prompt(context, question):
-#     return [{
-#         "role": "user",
-#         "content": [{
-#             "type": "text",
-#             "text": f"""
-# Read the context carefully.
-
-# Answer the question in one short sentence.
-# Use only information from the context.
-
-# Context:
-# {context}
-
-# Question:
-# {question}
-
-# Answer:
-# """
-#         }]
-#     }]
+# The message format is selected once in main() with set_prompt_format().
+PROMPT_FORMAT = "gemma"
 
 
-#qwen3-0.6b format:
+def set_prompt_format(model_type):
+    global PROMPT_FORMAT
+    if model_type not in ("gemma", "qwen"):
+        raise ValueError(f"Unknown model_type: {model_type}")
+    PROMPT_FORMAT = model_type
+
+
 def create_prompt(context, question):
-    return [{
-        "role": "user",
-        "content": f"""
+    text = f"""
 Read the context carefully.
 
 Answer the question in one short sentence.
@@ -102,7 +100,13 @@ Question:
 
 Answer:
 """
-    }]
+    if PROMPT_FORMAT == "gemma":
+        return [{
+            "role": "user",
+            "content": [{"type": "text", "text": text}]
+        }]
+    return [{"role": "user", "content": text}]
+
 
 # ============================================================================
 # BLEURT
@@ -170,19 +174,23 @@ class BleurtScorer:
 
 
 # ============================================================================
-# Gemma
+# Language model (Gemma / Qwen)
 # ============================================================================
 
-class GemmaRunner:
+class LMRunner:
     """Generate answers with length-sorted, padded micro-batches."""
 
-    def __init__(self, model_name, device, max_new_tokens=DEFAULT_MAX_NEW_TOKENS, gen_batch=DEFAULT_GEN_BATCH):
+    def __init__(self, model_name, device, max_new_tokens=DEFAULT_MAX_NEW_TOKENS,
+                 gen_batch=DEFAULT_GEN_BATCH, enable_thinking=None):
         self.device = device
         self.gen_batch = gen_batch
         self.max_new_tokens = max_new_tokens
+        self.enable_thinking = enable_thinking
 
         self.tok = AutoTokenizer.from_pretrained(model_name)
         self.tok.padding_side = "left"
+        if self.tok.pad_token_id is None:
+            self.tok.pad_token = self.tok.eos_token
 
         dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
         self.model = AutoModelForCausalLM.from_pretrained(
@@ -200,7 +208,12 @@ class GemmaRunner:
         }
 
     def render(self, messages):
-        return self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        kwargs = {}
+        if self.enable_thinking is not None:
+            kwargs["enable_thinking"] = self.enable_thinking
+        return self.tok.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **kwargs
+        )
 
     @torch.inference_mode()
     def generate(self, list_of_messages):
@@ -317,9 +330,23 @@ class LimeBLEURTExplainer:
 # Dataset processing
 # ============================================================================
 
+def load_split(args, split):
+    """Load a split from a saved dataset directory, or from rajpurkar/squad."""
+    if args.dataset_path:
+        from datasets import load_from_disk
+        dataset_dict = load_from_disk(args.dataset_path)
+        if split not in dataset_dict:
+            raise KeyError(
+                f"Split '{split}' not found in {args.dataset_path}. "
+                f"Available splits: {list(dataset_dict.keys())}"
+            )
+        return dataset_dict[split]
+    return load_dataset("rajpurkar/squad", split=split)
+
+
 def process_split(split, args, runner, bleurt, explainer, device):
     """Process the remaining examples on one GPU and append directly to JSONL."""
-    ds = load_dataset("rajpurkar/squad", split=split)
+    ds = load_split(args, split)
     total_size = len(ds)
 
     # Select dataset percentage from the beginning.
@@ -335,7 +362,7 @@ def process_split(split, args, runner, bleurt, explainer, device):
     os.makedirs(args.out_dir, exist_ok=True)
     out_path = os.path.join(args.out_dir, f"{split}.jsonl")
 
-    # Resume from the existing merged output. Read it completely before opening
+    # Resume from the existing output. Read it completely before opening
     # the same file in append mode, so previously completed records are preserved.
     done = set()
     if os.path.exists(out_path):
@@ -464,6 +491,8 @@ def process_split(split, args, runner, bleurt, explainer, device):
                     "lime_intercept": state["intercept"],
                     "lime_num_samples": args.num_samples,
                     "lime_time_sec": round(lime_total, 4),
+                    # Key name kept for compatibility with existing records;
+                    # it holds the time of the original (unperturbed) generation.
                     "original_gemma_time_sec": round(original_time_per_example, 4),
                     "lime_time_breakdown_sec": {
                         "perturb": round(state["perturb_time"], 4),
@@ -472,6 +501,9 @@ def process_split(split, args, runner, bleurt, explainer, device):
                         "regression": round(state["regression_time"], 4)
                     }
                 }
+                # Optional field, present only for adversarial datasets from prepare_datasets.py.
+                if "distractor" in example:
+                    record["distractor"] = example["distractor"]
                 records.append(record)
 
             # Append completed records immediately, preserving resumability.
@@ -497,12 +529,20 @@ def process_split(split, args, runner, bleurt, explainer, device):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="SQuAD + Gemma-3-1B + LIME(BLEURT) - Single GPU"
+        description="SQuAD-style QA + (Gemma | Qwen) + LIME(BLEURT) - Single GPU"
     )
+    parser.add_argument("--model_type", required=True, choices=["gemma", "qwen"],
+                        help="Chat message format: gemma (list of text parts) or qwen (plain string).")
+    parser.add_argument("--model", required=True,
+                        help="Path (or HF id) of the language model.")
+    parser.add_argument("--out_dir", required=True,
+                        help="Directory for <split>.jsonl outputs.")
     parser.add_argument("--split", default="both", choices=["train", "validation", "both"])
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--dataset_path", default=None,
+                        help="Dataset saved with save_to_disk(); default is rajpurkar/squad.")
+    parser.add_argument("--enable_thinking", default="default", choices=["default", "true", "false"],
+                        help="Forwarded to apply_chat_template (Qwen3). 'default' passes nothing.")
     parser.add_argument("--bleurt", default=DEFAULT_BLEURT)
-    parser.add_argument("--out_dir", default=DEFAULT_OUT_DIR)
     parser.add_argument("--data_percent", type=float, default=10.0)
     parser.add_argument("--num_samples", type=int, default=DEFAULT_NUM_SAMPLES)
     parser.add_argument("--max_new_tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
@@ -535,6 +575,9 @@ def main():
             "CUDA is not available. Set CUDA_VISIBLE_DEVICES to the GPU you want to use."
         )
 
+    set_prompt_format(args.model_type)
+    enable_thinking = {"default": None, "true": True, "false": False}[args.enable_thinking]
+
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -545,14 +588,17 @@ def main():
     print(f"Device: {device}")
     print(f"GPU: {torch.cuda.get_device_name(device)}")
     print(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES')}")
+    print(f"Model type: {args.model_type} | Model: {args.model} | enable_thinking: {args.enable_thinking}")
+    print(f"Dataset: {args.dataset_path or 'rajpurkar/squad'}")
     print(
-        f"Example batch: {args.example_batch} | Gemma batch: {args.gen_batch} | "
+        f"Example batch: {args.example_batch} | LM batch: {args.gen_batch} | "
         f"BLEURT batch: {args.bleurt_batch}"
     )
     print(f"Output directory: {args.out_dir}")
     print("=" * 72)
 
-    runner = GemmaRunner(args.model, device, args.max_new_tokens, args.gen_batch)
+    runner = LMRunner(args.model, device, args.max_new_tokens, args.gen_batch,
+                      enable_thinking=enable_thinking)
     bleurt = BleurtScorer(args.bleurt, device, batch_size=args.bleurt_batch)
     explainer = LimeBLEURTExplainer(kernel_width=DEFAULT_KERNEL_WIDTH)
 

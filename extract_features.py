@@ -2,7 +2,20 @@
 # -*- coding: utf-8 -*-
 
 """
-WRACE feature extraction for the existing LIME JSONL files.
+WRACE feature extraction for the existing LIME JSONL files (Gemma, Qwen, ...).
+
+Only one argument is normally needed: --model-name (the folder name of the model under
+<base-dir>, e.g. gemma3-1b, qwen25-05b, qwen3-06b). From it the script derives
+
+    train JSONL : <base-dir>/<model-name>/lime_scores/train.jsonl
+    test  JSONL : <base-dir>/<model-name>/lime_scores/validation.jsonl
+    cache dir   : <base-dir>/<model-name>/feature_cache
+    model path  : <models-dir>/<model-name>
+    chat format : gemma -> content=[{"type":"text",...}], qwen -> content="..."
+                  (inferred from the name; override with --model-type)
+
+Every derived value can be overridden explicitly (--train-jsonl, --test-jsonl, --cache-dir,
+--model, --model-type), e.g. to extract features for another dataset.
 
 This script is compatible with the current wrace.py and train.py:
 - It does not require model_input or output_token_ids in the source JSONL.
@@ -13,8 +26,22 @@ This script is compatible with the current wrace.py and train.py:
 - It then extracts the cached WRACE features with eager attention.
 - It writes the exact shard fields expected by train.py's Split class.
 
-Run on physical GPU 5:
-    CUDA_VISIBLE_DEVICES=5 python WRACE/extract_features.py --device cuda:0
+IMPORTANT: the prompt built here must be identical to the one used in the LIME run
+(lime_inference.py). For Qwen3 this includes --enable-thinking: use the same value that was
+used for LIME. With the default (auto) thinking is switched off for Qwen3 models only and
+nothing is passed for any other model.
+
+Examples (physical GPU 5):
+    CUDA_VISIBLE_DEVICES=5 python extract_features.py --model-name gemma3-1b
+    CUDA_VISIBLE_DEVICES=5 python extract_features.py --model-name qwen25-05b
+    CUDA_VISIBLE_DEVICES=5 python extract_features.py --model-name qwen3-06b
+    # quick test on 20 records into a separate cache:
+    CUDA_VISIBLE_DEVICES=5 python extract_features.py --model-name qwen3-06b --limit 20 \
+        --cache-dir /mnt/disk3/honarvar/WRACE/qwen3-06b/feature_cache_test
+    # another dataset, test split only (zero-shot transfer):
+    CUDA_VISIBLE_DEVICES=5 python extract_features.py --model-name gemma3-1b --splits test \
+        --test-jsonl /mnt/disk3/honarvar/WRACE/gemma3-1b/squad_addsent/lime_scores/validation.jsonl \
+        --cache-dir  /mnt/disk3/honarvar/WRACE/gemma3-1b/squad_addsent/feature_cache
 
 No generation model is loaded. The feature stage uses eager attention,
 as required by wrace.py.
@@ -30,23 +57,18 @@ import torch
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from wrace import GemmaLimeWrapper
+try:
+    from wrace import LMLimeWrapper as FeatureWrapper
+except ImportError:  # older wrace.py without the generic class name
+    from wrace import GemmaLimeWrapper as FeatureWrapper
 
 
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
 
-DEFAULT_TRAIN_JSONL = (
-    "/mnt/disk3/honarvar/WRACE/gemma3-1b/lime_scores/train.jsonl"
-)
-DEFAULT_TEST_JSONL = (
-    "/mnt/disk3/honarvar/WRACE/gemma3-1b/lime_scores/validation.jsonl"
-)
-DEFAULT_GEMMA_MODEL = "/mnt/disk3/honarvar/models/gemma3-1b"
-DEFAULT_CACHE_DIR = (
-    "/mnt/disk3/honarvar/WRACE/gemma3-1b/feature_cache"
-)
+DEFAULT_BASE_DIR = "/mnt/disk3/honarvar/WRACE"
+DEFAULT_MODELS_DIR = "/mnt/disk3/honarvar/models"
 
 DEFAULT_SHARD_SIZE = 500
 DEFAULT_SELECTED_LAYERS = "-4,-1"
@@ -54,15 +76,11 @@ DEFAULT_ATTENTION_LAYERS = 4
 
 
 # ---------------------------------------------------------------------------
-# Prompt construction -- must match lime_inference_single_gpu.py
+# Prompt construction -- must match lime_inference.py
 # ---------------------------------------------------------------------------
 
-def create_prompt(context, question):
-    return [{
-        "role": "user",
-        "content": [{
-            "type": "text",
-            "text": f"""
+def create_prompt(context, question, fmt="qwen"):
+    text = f"""
 Read the context carefully.
 
 Answer the question in one short sentence.
@@ -76,17 +94,22 @@ Question:
 
 Answer:
 """
-        }]
-    }]
+    if fmt == "gemma":
+        return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+    return [{"role": "user", "content": text}]
 
 
-def render_prompt(tokenizer, context, question):
+def render_prompt(tokenizer, context, question, fmt="qwen", enable_thinking=None):
     normalized_context = " ".join(str(context).split())
-    messages = create_prompt(normalized_context, question)
+    messages = create_prompt(normalized_context, question, fmt)
+    kwargs = {}
+    if enable_thinking is not None:
+        kwargs["enable_thinking"] = enable_thinking
     return tokenizer.apply_chat_template(
         messages,
         tokenize=False,
         add_generation_prompt=True,
+        **kwargs,
     )
 
 
@@ -201,7 +224,7 @@ def load_completed_ids(split_dir):
 # ---------------------------------------------------------------------------
 
 def encode_stored_answer(tokenizer, model_input, model_output, record_id):
-    """Recover continuation IDs without asking Gemma to generate again.
+    """Recover continuation IDs without asking the model to generate again.
 
     Tokenize prompt+answer as one string and accept only a tokenization whose
     prefix is exactly the prompt tokenization. This is important because
@@ -293,7 +316,11 @@ def prepare_split_jsonl(
             try:
                 context = record["context"]
                 question = record["question"]
-                model_input = render_prompt(tokenizer, context, question)
+                model_input = render_prompt(
+                    tokenizer, context, question,
+                    fmt=args.prompt_format,
+                    enable_thinking=args.enable_thinking_value,
+                )
                 answer_ids = encode_stored_answer(
                     tokenizer,
                     model_input,
@@ -352,7 +379,6 @@ def save_shard(split_dir, shard_index, examples, selected_layers):
         f"[save] {path.name}: {len(examples):,} examples, "
         f"{int(lengths.sum()):,} words"
     )
-
 
 
 def extract_split_features(
@@ -511,17 +537,82 @@ def extract_split_features(
 
 
 # ---------------------------------------------------------------------------
+# Argument resolution
+# ---------------------------------------------------------------------------
+
+def resolve_arguments(parser, args):
+    """Fill every derived path / format from --model-name unless given explicitly."""
+    if args.model_name is None and args.model:
+        args.model_name = os.path.basename(os.path.normpath(args.model))
+
+    needs_name = (
+        args.model is None
+        or args.cache_dir is None
+        or (args.splits in ("both", "train") and args.train_jsonl is None)
+        or (args.splits in ("both", "test") and args.test_jsonl is None)
+    )
+    if needs_name and not args.model_name:
+        parser.error(
+            "Give --model-name (e.g. gemma3-1b, qwen25-05b, qwen3-06b), "
+            "or pass --model, --cache-dir and the needed --train-jsonl/--test-jsonl explicitly."
+        )
+
+    model_dir = os.path.join(args.base_dir, args.model_name or "")
+    if args.model is None:
+        args.model = os.path.join(args.models_dir, args.model_name)
+    if args.cache_dir is None:
+        args.cache_dir = os.path.join(model_dir, "feature_cache")
+    if args.train_jsonl is None:
+        args.train_jsonl = os.path.join(model_dir, "lime_scores", "train.jsonl")
+    if args.test_jsonl is None:
+        args.test_jsonl = os.path.join(model_dir, "lime_scores", "validation.jsonl")
+
+    # Chat-message format.
+    if args.model_type == "auto":
+        label = f"{args.model_name or ''} {args.model}".lower()
+        if "gemma" in label:
+            args.prompt_format = "gemma"
+        elif "qwen" in label:
+            args.prompt_format = "qwen"
+        else:
+            parser.error("Could not infer the model type; pass --model-type gemma or qwen.")
+    else:
+        args.prompt_format = args.model_type
+
+    # enable_thinking: must be identical to the value used in the LIME run.
+    if args.enable_thinking == "auto":
+        label = f"{args.model_name or ''} {args.model}".lower()
+        args.enable_thinking_value = False if "qwen3" in label else None
+    else:
+        args.enable_thinking_value = {"default": None, "true": True, "false": False}[args.enable_thinking]
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract WRACE features from existing LIME JSONL files."
+        description="Extract WRACE features from existing LIME JSONL files (Gemma, Qwen, ...)."
     )
-    parser.add_argument("--train-jsonl", default=DEFAULT_TRAIN_JSONL)
-    parser.add_argument("--test-jsonl", default=DEFAULT_TEST_JSONL)
-    parser.add_argument("--gemma-model", default=DEFAULT_GEMMA_MODEL)
-    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR)
+    parser.add_argument("--model-name", default=None,
+                        help="Model folder name under --base-dir (gemma3-1b, qwen25-05b, qwen3-06b). "
+                             "Derives JSONL, cache and model paths and the chat format.")
+    parser.add_argument("--model-type", default="auto", choices=["auto", "gemma", "qwen"],
+                        help="Chat-message format; auto infers it from the model name.")
+    parser.add_argument("--enable-thinking", default="auto",
+                        choices=["auto", "default", "true", "false"],
+                        help="Forwarded to apply_chat_template. auto = False for Qwen3 only, "
+                             "nothing otherwise. Must match the LIME run.")
+    parser.add_argument("--base-dir", default=DEFAULT_BASE_DIR)
+    parser.add_argument("--models-dir", default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--model", "--gemma-model", dest="model", default=None,
+                        help="Explicit model path (default: <models-dir>/<model-name>).")
+    parser.add_argument("--train-jsonl", default=None)
+    parser.add_argument("--test-jsonl", default=None)
+    parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--splits", default="both", choices=["both", "train", "test"],
+                        help="Which splits to extract (use test for validation-only datasets).")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--dtype",
@@ -529,7 +620,7 @@ def main():
         choices=["auto", "bfloat16", "float16", "float32"],
     )
     parser.add_argument("--shard-size", type=int, default=DEFAULT_SHARD_SIZE)
-    parser.add_argument("--feature-batch-size", type=int, default=16)
+    parser.add_argument("--feature-batch-size", type=int, default=8)
     parser.add_argument(
         "--selected-layers", default=DEFAULT_SELECTED_LAYERS
     )
@@ -548,6 +639,8 @@ def main():
         parser.error("--attention-layers must be >= 1.")
     if args.limit < 0:
         parser.error("--limit cannot be negative.")
+
+    resolve_arguments(parser, args)
 
     device = torch.device(args.device)
     if device.type == "cuda":
@@ -573,7 +666,15 @@ def main():
     if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(device)}")
         print(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES')}")
-    print(f"Gemma: {args.gemma_model}")
+    print(f"Model name: {args.model_name} | path: {args.model}")
+    print(f"Chat format: {args.prompt_format} | enable_thinking: {args.enable_thinking_value} "
+          f"(must match the LIME run)")
+    print(f"Splits: {args.splits}")
+    if args.splits in ("both", "train"):
+        print(f"Train JSONL: {train_path}")
+    if args.splits in ("both", "test"):
+        print(f"Test JSONL: {test_path}")
+    print(f"Cache dir: {cache_dir}")
     print(f"Selected layers: {selected_layers}")
     print(f"Attention layers: {args.attention_layers}")
     print(f"Shard size: {args.shard_size}")
@@ -581,12 +682,13 @@ def main():
     print(f"Gradient features: {not args.no_grad_features}")
     print("=" * 78)
 
-    split_specs = [
-        ("train", train_path),
-        ("test", test_path),
-    ]
+    split_specs = []
+    if args.splits in ("both", "train"):
+        split_specs.append(("train", train_path))
+    if args.splits in ("both", "test"):
+        split_specs.append(("test", test_path))
 
-    # Identify successful cached examples before spending time regenerating answers.
+    # Identify successful cached examples before spending time on preparation.
     completed = {}
     for split_name, _ in split_specs:
         split_dir = cache_dir / split_name
@@ -596,10 +698,10 @@ def main():
     start_time = time.time()
 
     # Phase 1: reconstruct prompts and recover answer IDs from stored model_output.
-    # This phase uses only the tokenizer; no second Gemma generation is performed.
+    # This phase uses only the tokenizer; no second generation is performed.
     print("\n[phase 1/2] Reconstructing model_input and recovering stored answer token IDs...")
     tokenizer = AutoTokenizer.from_pretrained(
-        args.gemma_model,
+        args.model,
         use_fast=True,
     )
     if not tokenizer.is_fast:
@@ -628,17 +730,17 @@ def main():
             f"tokenization failures: {len(failed):,}"
         )
 
-    # Phase 2: load Gemma with eager attention and compute WRACE cache features.
-    print("\n[phase 2/2] Loading Gemma with eager attention...")
+    # Phase 2: load the model with eager attention and compute WRACE cache features.
+    print("\n[phase 2/2] Loading the language model with eager attention...")
     dtype = get_dtype(args.dtype, device)
     feature_model = AutoModelForCausalLM.from_pretrained(
-        args.gemma_model,
+        args.model,
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
         attn_implementation="eager",
     ).to(device).eval()
 
-    wrapper = GemmaLimeWrapper(
+    wrapper = FeatureWrapper(
         gemma=feature_model,
         tokenizer=tokenizer,
         selected_layers=selected_layers,
